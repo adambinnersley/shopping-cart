@@ -445,6 +445,11 @@ class Order extends Basket
             }
             $table .= '</td><td class="align-center" valign="middle">' . Currency::getCurrencySymbol($this->config->currency) . $product['price'] . '</td><td class="align-center" valign="middle">' . Currency::getCurrencySymbol($this->config->currency) . number_format(($product['quantity'] * $product['price']), Currency::getCurrencyDecimals($this->config->currency), '.', '') . "</td></tr>\n\r";
         }
+        if ($tangible === false && !empty($orderInfo['voucher']) && floatval(isset($orderInfo['discount']) ? $orderInfo['discount'] : 0) > 0) {
+            $symbol = Currency::getCurrencySymbol($this->config->currency);
+            $table .= '<tr><td colspan="3" align="right" valign="middle">Discount (' . htmlspecialchars($orderInfo['voucher'], ENT_QUOTES, 'UTF-8') . '):</td><td class="align-center" valign="middle">-' . $symbol . $orderInfo['discount'] . "</td></tr>\n\r"
+                . '<tr><td colspan="3" align="right" valign="middle"><strong>Total paid:</strong></td><td class="align-center" valign="middle"><strong>' . $symbol . $orderInfo['cart_total'] . "</strong></td></tr>\n\r";
+        }
         $table .= '</table>';
         return $table;
     }

@@ -5,7 +5,6 @@ namespace ShoppingCart;
 use DBAL\Database;
 use Configuration\Config;
 use ShoppingCart\Modifiers\Cost;
-use DBAL\Modifiers\Modifier;
 use Blocking\IPBlock;
 
 class Basket
@@ -30,8 +29,14 @@ class Basket
      *              totals it produced are lower than what is actually owed
      */
     protected $pricing_failed = false;
-    
+
     protected $decimals;
+
+    /**
+     * @var float The least a discount code may bring the goods total down to.
+     *            Card processors refuse very small charges (Stripe: 30p).
+     */
+    protected $voucher_minimum_total = 0.30;
     
     /**
      * Adds instance of the required classes and clears old orders
@@ -309,16 +314,18 @@ class Basket
         $totaltax = 0;
         $totalweight = 0;
         $subtotal = 0;
+        $lines = [];
         $this->pricing_failed = false;
-        
+
         if (!empty($this->products) && is_array($this->products)) {
-            foreach ($this->products as $product) {
+            foreach ($this->products as $i => $product) {
                 $productInfo = $this->product->getProductByID($product['product_id']);
                 $price = $this->itemUnitPrice($product);
                 if ($price === false) {
                     $this->pricing_failed = true;
                     $price = 0;
                 }
+                $lines[$i] = ['product_id' => $product['product_id'], 'quantity' => intval($product['quantity']), 'price' => floatval($price), 'tax_id' => $productInfo['tax_id']];
                 $totaltax = $totaltax + ($this->tax->calculateItemTax($productInfo['tax_id'], $price) * $product['quantity']);
                 $totalweight = $totalweight + ($this->product->getProductWeight($product['product_id']) * $product['quantity']);
                 $subtotal = $subtotal + ($price * $product['quantity']);
@@ -327,11 +334,57 @@ class Basket
                 }
             }
         }
+        $discount = $this->voucherDiscount($lines, $subtotal);
+        // Prices include tax, so a discounted line's tax is worked out again on what is paid for it.
+        foreach ($discount['lines'] as $i => $lineDiscount) {
+            $line = $lines[$i];
+            $totaltax = $totaltax - ($this->tax->calculateItemTax($line['tax_id'], $line['price']) * $line['quantity']) + $this->tax->calculateItemTax($line['tax_id'], max(($line['price'] * $line['quantity']) - $lineDiscount, 0));
+        }
+        $totaltax = max($totaltax, 0);
         $this->totals['subtotal'] = Cost::priceUnits(($subtotal - $totaltax), $this->decimals);
-        $this->totals['discount'] = Cost::priceUnits(0, $this->decimals);
+        $this->totals['discount'] = Cost::priceUnits($discount['discount'], $this->decimals);
         $this->totals['tax'] = Cost::priceUnits($totaltax, $this->decimals);
         $this->totals['delivery'] = Cost::priceUnits($this->getDeliveryCost($totalweight), $this->decimals);
         $this->totals['total'] = Cost::priceUnits((($subtotal - $this->totals['discount']) + $this->totals['delivery']), $this->decimals);
+    }
+
+    /**
+     * The discount the basket's code gives on its lines
+     *
+     * The basket is the order the lines belong to; a code that can no longer
+     * be used, or does not apply to any line, gives nothing.
+     * @param array $lines From updateTotals()
+     * @param float $goodsTotal The lines' total before any discount
+     * @return array ['discount' => float, 'lines' => [line key => discount]]
+     */
+    protected function voucherDiscount(array $lines, $goodsTotal)
+    {
+        $none = ['discount' => 0, 'lines' => []];
+        $first = (is_array($this->products) ? reset($this->products) : false);
+        if (empty($lines) || !is_array($first) || empty($first['order_id'])) {
+            return $none;
+        }
+        $order = $this->db->select($this->config->table_basket, ['order_id' => $first['order_id']], '*', [], false);
+        if (!is_array($order) || empty($order['voucher'])) {
+            return $none;
+        }
+        $voucher = $this->voucher->findVoucher($order['voucher'], $order);
+        if (!is_array($voucher)) {
+            return $none;
+        }
+        $result = Voucher::calculate($voucher, $lines, $this->decimals, max(floatval($goodsTotal) - $this->voucher_minimum_total, 0));
+        return ['discount' => $result['discount'], 'lines' => $result['lines']];
+    }
+
+    /**
+     * Set the least a discount code may bring the goods total down to
+     * @param float $amount
+     * @return $this
+     */
+    public function setVoucherMinimumTotal($amount)
+    {
+        $this->voucher_minimum_total = max(floatval($amount), 0);
+        return $this;
     }
     
     /**
@@ -406,23 +459,135 @@ class Basket
     }
     
     /**
-     * Inserts a voucher code into the order, checks to see if the code is active first before adding else will insert NULL as the code so no discount is applied
+     * Put a discount code on the open basket
      * @param string $code This should be the unique voucher code
-     * @return boolean If the code is successfully update will return true else returns false if nothing has been updated
+     * @return boolean True when the code was applied
      */
     public function addVoucherCode($code)
     {
         return $this->updateVoucherCode($code);
     }
-    
+
     /**
-     * Inserts a voucher code into the order, checks to see if the code is active first before adding else will insert NULL as the code so no discount is applied
+     * Put a discount code on the open basket; an empty or unusable code takes off any code it has
      * @param string $code This should be the unique voucher code
-     * @return boolean If the code is successfully update will return true else returns false if nothing has been updated
+     * @return boolean True when the basket's code changed
      */
     public function updateVoucherCode($code)
     {
-        $voucherInfo = $this->voucher->getVoucherByCode($code, true);
-        return $this->db->update($this->config->table_basket, ['voucher' => Modifier::setNullOnEmpty($voucherInfo['code'])], ['customer_id' => ($this->user->getUserID() === 0 ? 'IS NULL' : $this->user->getUserID()), 'sessionid' => session_id(), 'status' => 1, 'deleted_at' => 'IS NULL'], 1);
+        if ($this->applyVoucherCode($code)['error'] === false) {
+            return true;
+        }
+        $basket = $this->openBasketRow();
+        return ($basket !== false && !empty($basket['voucher']) && $this->removeVoucherCode());
+    }
+
+    /**
+     * The open basket's row, without its products, or false
+     * @param array $additional Additional where fields
+     * @return array|false
+     */
+    protected function openBasketRow($additional = [])
+    {
+        $row = $this->db->select($this->config->table_basket, $this->liveOnly(array_merge(['customer_id' => ($this->user->getUserID() === 0 ? 'IS NULL' : $this->user->getUserID()), 'sessionid' => session_id(), 'status' => 1], $additional)), '*', ['order_id' => 'DESC'], false);
+        return (is_array($row) ? $row : false);
+    }
+
+    /**
+     * Put a discount code on the open basket and save its totals
+     * @param string $code What the customer typed
+     * @param array $additional Additional where fields
+     * @return array ['error' => boolean, 'message' => string]
+     */
+    public function applyVoucherCode($code, $additional = [])
+    {
+        $code = Voucher::normaliseCode($code);
+        $this->products = [];
+        $basket = $this->getBasket('', $additional);
+        if (!is_array($basket) || empty($basket['products']) || !is_array($basket['products'])) {
+            $this->products = [];
+            return ['error' => true, 'message' => 'Please add something to your basket before entering a discount code.'];
+        }
+        if ($code === '') {
+            return ['error' => true, 'message' => 'Please enter a discount code.'];
+        }
+        $voucherInfo = $this->voucher->findVoucher($code, $basket, false);
+        $reason = (is_array($voucherInfo) ? $this->voucher->unavailableReason($voucherInfo) : 'missing');
+        if ($reason !== false) {
+            $messages = [
+                'expired' => 'Sorry, the discount code ' . $code . ' has expired.',
+                'used' => 'Sorry, the discount code ' . $code . ' is no longer available.',
+            ];
+            return ['error' => true, 'message' => (isset($messages[$reason]) ? $messages[$reason] : 'Sorry, ' . $code . ' is not a valid discount code.')];
+        }
+        $lines = [];
+        foreach ($basket['products'] as $i => $product) {
+            $price = $this->itemUnitPrice($product);
+            $lines[$i] = ['product_id' => $product['product_id'], 'quantity' => intval($product['quantity']), 'price' => ($price === false ? 0 : floatval($price))];
+        }
+        if (Voucher::calculate($voucherInfo, $lines, $this->decimals)['discount'] <= 0) {
+            return ['error' => true, 'message' => 'Sorry, the discount code ' . $code . ' cannot be used with the items in your basket.'];
+        }
+        $this->db->update($this->config->table_basket, ['voucher' => $voucherInfo['code']], ['order_id' => $basket['order_id'], 'status' => 1], 1);
+        $this->refreshBasketTotals($additional);
+        return ['error' => false, 'message' => 'The discount code ' . $voucherInfo['code'] . ' has been applied.'];
+    }
+
+    /**
+     * Take the discount code off the open basket and save its totals
+     * @param array $additional Additional where fields
+     * @return boolean
+     */
+    public function removeVoucherCode($additional = [])
+    {
+        $basket = $this->openBasketRow($additional);
+        if ($basket === false) {
+            return false;
+        }
+        $this->db->update($this->config->table_basket, ['voucher' => null], ['order_id' => $basket['order_id'], 'status' => 1], 1);
+        return $this->refreshBasketTotals($additional);
+    }
+
+    /**
+     * Check the open basket's code can still be used, before its total is shown or charged
+     *
+     * A code that has expired, been switched off or used up since it was
+     * entered is taken off; otherwise the totals are saved again so the stored
+     * discount matches the code's current terms. A basket whose payment has
+     * already gone through must be settled before this is called, or its
+     * total could change under the payment.
+     * @param array $additional Additional where fields
+     * @return string|false A message for the customer when the code was removed
+     */
+    public function recheckVoucherCode($additional = [])
+    {
+        $basket = $this->openBasketRow($additional);
+        if ($basket === false || empty($basket['voucher'])) {
+            return false;
+        }
+        if ($this->voucher->findVoucher($basket['voucher'], $basket) === false) {
+            $this->removeVoucherCode($additional);
+            return 'The discount code ' . Voucher::normaliseCode($basket['voucher']) . ' is no longer available, so it has been removed from your basket.';
+        }
+        $this->refreshBasketTotals($additional);
+        return false;
+    }
+
+    /**
+     * Work the open basket's totals out again and save them
+     * @param array $additional Additional where fields
+     * @return boolean
+     */
+    public function refreshBasketTotals($additional = [])
+    {
+        $this->products = [];
+        $basket = $this->getBasket('', $additional);
+        if (!is_array($basket) || empty($this->products) || !is_array($this->products)) {
+            $this->products = [];
+            return false;
+        }
+        $result = $this->updateBasket($additional);
+        $this->products = [];
+        return (bool)$result;
     }
 }

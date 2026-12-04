@@ -382,6 +382,9 @@ CREATE TABLE IF NOT EXISTS `store_orders` (
   `shipped` datetime DEFAULT NULL,
   `mailsent` tinyint(1) UNSIGNED ZEROFILL DEFAULT '0',
   `followed_up` tinyint(1) UNSIGNED NOT NULL DEFAULT '0',
+  `payment_intent` varchar(80) DEFAULT NULL,
+  `deleted_at` datetime DEFAULT NULL,
+  `deleted_by` varchar(100) DEFAULT NULL,
   PRIMARY KEY (`order_id`),
   UNIQUE KEY `cart_id` (`order_no`),
   KEY `cust_id` (`customer_id`),
@@ -510,7 +513,7 @@ CREATE TABLE IF NOT EXISTS `store_vouchers` (
   `percent` varchar(10) DEFAULT NULL,
   `amount` varchar(10) DEFAULT NULL,
   `description` text,
-  `expire` datetime NOT NULL,
+  `expire` datetime DEFAULT NULL,
   `selected_products` text,
   `allowed` smallint(6) UNSIGNED NOT NULL DEFAULT '0',
   `times_used` smallint(6) UNSIGNED NOT NULL DEFAULT '0',
@@ -541,8 +544,7 @@ ALTER TABLE `store_downloads`
 
 ALTER TABLE `store_orders`
   ADD CONSTRAINT `store_orders_ibfk_1` FOREIGN KEY (`customer_id`) REFERENCES `users` (`id`) ON DELETE CASCADE ON UPDATE CASCADE,
-  ADD CONSTRAINT `store_orders_ibfk_2` FOREIGN KEY (`delivery_id`) REFERENCES `users_delivery_address` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
-  ADD CONSTRAINT `store_orders_ibfk_3` FOREIGN KEY (`voucher`) REFERENCES `store_vouchers` (`code`) ON DELETE SET NULL ON UPDATE CASCADE;
+  ADD CONSTRAINT `store_orders_ibfk_2` FOREIGN KEY (`delivery_id`) REFERENCES `users_delivery_address` (`id`) ON DELETE SET NULL ON UPDATE CASCADE;
 
 ALTER TABLE `store_order_products`
   ADD CONSTRAINT `store_order_products_ibfk_1` FOREIGN KEY (`order_id`) REFERENCES `store_orders` (`order_id`) ON DELETE CASCADE ON UPDATE CASCADE,
